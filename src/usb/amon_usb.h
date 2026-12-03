@@ -157,6 +157,7 @@ class USBDevice {
   std::function<void(size_t)> inputListener_;
   std::function<void(const IOUSBIsocFrame*, size_t)> frameListener_;
   std::string lastError_;
+  std::recursive_mutex writeMutex_;
 
   uint64_t sampleAccumulator_ = 0;
   std::atomic<uint64_t> readCompletions_{0};

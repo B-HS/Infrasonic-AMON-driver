@@ -35,6 +35,7 @@ UAC1 스타일 클래스 요청을 vendor 인터페이스에 보냅니다.
 - 44.1kHz: 5/6 샘플(30/36B), 88.2kHz: 11/12(66/72B), 96kHz: 12(72B)
 - 검증된 전송 설정: 32 microframe(4ms) 단위, 4개 in flight, 요청 크기 36B/µframe
 - kext 분석상 `numFrames`는 microframe 단위, `frameStart`는 1ms 버스 프레임 단위입니다.
+- CoreAudio HAL에서 사용 가능한 포맷을 노출할 때 `AudioStreamRangedDescription` 배열을 사용해야 합니다. `AudioStreamBasicDescription` 배열로 반환하면 CoreAudio가 일부 레이트만 인식합니다.
 
 ## 4. 코덱 제어 (bit-bang)
 
@@ -55,6 +56,10 @@ UAC1 스타일 클래스 요청을 vendor 인터페이스에 보냅니다.
 - 패킷당 CPort 바이트 1개씩, 순서대로 전송
 - 스트리밍이 활성화된 상태에서만 전송이 완료됩니다.
 - 1ms 간격으로 보내면 안정적으로 적용됩니다.
+- `[0..3]`과 `[4..7]`은 서로 다른 MIDI 포트의 4바이트 슬롯입니다. 하나의 메시지를 두 슬롯에 나누어 넣지 않습니다.
+- 단일 포트 구현은 4바이트 그룹을 `[0..3]`에 넣고 `[4..7]`은 `0xFD`로 채웁니다. 6바이트 메시지는 4바이트 + 2바이트 두 패킷이 됩니다.
+- MIDI CPort는 AMON에서 `0xE0`입니다. kext의 `isPloytecBulkDevice`는 `0A4A`, `0A92` 등만 참이므로 `1A4E:7021`은 `0xFF` 경로가 아닙니다.
+- 패널의 bit-bang 제어는 CPort `0x9F` 계열을 사용합니다. 따라서 MIDI와 제어는 같은 bulk 엔드포인트를 공유하지만 CPort로 구분됩니다.
 
 ### 레지스터 맵
 
@@ -78,6 +83,8 @@ UAC1 스타일 클래스 요청을 vendor 인터페이스에 보냅니다.
 - HAL 플러그인: `com.simsaudio.amon.hal` (2008, i386/ppc). kext와 공유 메모리로 통신하며 CoreAudio HAL 플러그인으로 동작
 - MIDI 드라이버: 별도 `.plugin`
 - kext의 AJ 클래스는 bulk OUT 0x04로 9바이트 패킷(4+4 MIDI + 1 CPort)을 보내고 interrupt IN 0x83으로 MIDI/제어를 받습니다. AMON의 레벨 정보 경로는 kext에서 비활성(항상 0)이라, 레벨은 오디오 스트림에서 직접 계산했습니다.
+
+패널 UI, 설정 키, dB 공식, 레지스터 동작의 상세는 `docs/reverse-engineering/panel.md`에 정리했습니다.
 
 ## 6. 원본 아티팩트
 

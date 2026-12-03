@@ -5,11 +5,16 @@ FRAMEWORKS := -framework CoreAudio -framework CoreFoundation -framework IOKit
 TARGET := build/AmonHAL.driver
 BINARY := $(TARGET)/Contents/MacOS/AmonHAL
 
-SOURCES := src/hal/AmonHAL.cpp src/usb/amon_usb.cpp src/control/amon_control.cpp
+SOURCES := src/hal/AmonHAL.cpp src/usb/amon_usb.cpp src/control/amon_control.cpp src/midi/amon_midi.cpp
 
-.PHONY: all clean install-user install-system
+.PHONY: all clean install-user install-system panel
 
 all: $(BINARY)
+
+panel:
+	cd panel && xcodegen generate
+	cd panel && xcodebuild -project AmonPanel.xcodeproj -scheme AmonPanel -configuration Release \
+		-derivedDataPath ../build/panel-derived SYMROOT=../build/panel build
 
 $(BINARY): $(SOURCES) src/usb/amon_usb.h src/control/amon_control.h src/hal/Info.plist
 	@mkdir -p $(TARGET)/Contents/MacOS

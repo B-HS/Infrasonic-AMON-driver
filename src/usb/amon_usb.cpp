@@ -1,7 +1,6 @@
 #include "amon_usb.h"
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <chrono>
@@ -58,10 +57,6 @@ void store24(uint8_t* bytes, int32_t value) {
   bytes[0] = value & 0xFF;
   bytes[1] = (value >> 8) & 0xFF;
   bytes[2] = (value >> 16) & 0xFF;
-}
-
-uint64_t hostTimeNow() {
-  return mach_absolute_time();
 }
 
 }  // namespace
@@ -388,12 +383,20 @@ void USBDevice::refreshPipes() {
 }
 
 bool USBDevice::writeBulk(const void* data, size_t length, size_t& written) {
+  std::lock_guard<std::recursive_mutex> lock(writeMutex_);
   if (!interface_ || !bulkOutRef_) return false;
   UInt32 size = (UInt32)length;
   IOReturn result = (*interface_)->WritePipeTO(interface_, bulkOutRef_, const_cast<void*>(data), size,
                                                 1000, 1000);
+  if (result == kIOUSBPipeStalled) {
+    (*interface_)->ClearPipeStall(interface_, bulkOutRef_);
+    result = (*interface_)->WritePipeTO(interface_, bulkOutRef_, const_cast<void*>(data), size,
+                                        1000, 1000);
+  }
   if (result != kIOReturnSuccess) {
-    lastError_ = "bulk write failed";
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "bulk write failed 0x%08X", result);
+    lastError_ = buffer;
     written = 0;
     return false;
   }
@@ -402,6 +405,7 @@ bool USBDevice::writeBulk(const void* data, size_t length, size_t& written) {
 }
 
 bool USBDevice::writeControlByte(uint8_t value) {
+  std::lock_guard<std::recursive_mutex> lock(writeMutex_);
   if (!interface_ || !bulkOutRef_) {
     lastError_ = "bulk out pipe unavailable";
     return false;
@@ -435,6 +439,7 @@ std::string USBDevice::pipeInfo() const {
 
 bool USBDevice::writeControlSequence(const uint8_t* bytes, size_t count,
                                      uint32_t delayMicroseconds) {
+  std::lock_guard<std::recursive_mutex> lock(writeMutex_);
   for (size_t i = 0; i < count; i++) {
     if (!writeControlByte(bytes[i])) return false;
     if (delayMicroseconds) {
@@ -449,6 +454,11 @@ bool USBDevice::readInterrupt(void* buffer, size_t& length, uint32_t timeoutMill
   UInt32 size = (UInt32)length;
   IOReturn result = (*interface_)->ReadPipeTO(interface_, interruptInRef_, buffer, &size,
                                               timeoutMilliseconds, timeoutMilliseconds);
+  if (result == kIOUSBPipeStalled) {
+    (*interface_)->ClearPipeStall(interface_, interruptInRef_);
+    result = (*interface_)->ReadPipeTO(interface_, interruptInRef_, buffer, &size,
+                                       timeoutMilliseconds, timeoutMilliseconds);
+  }
   if (result != kIOReturnSuccess) {
     length = 0;
     return false;
@@ -662,7 +672,7 @@ void USBDevice::handleReadComplete(IOReturn result, void* arg0) {
   }
 }
 
-void USBDevice::handleWriteComplete(IOReturn result, void* arg0) {
+void USBDevice::handleWriteComplete(IOReturn, void* arg0) {
   Transfer* transfer = nullptr;
   for (auto& candidate : writeTransfers_) {
     if (candidate.frameList == arg0) {

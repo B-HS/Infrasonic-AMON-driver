@@ -13,12 +13,14 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "control/amon_control.h"
 #include "control/amon_shared.h"
+#include "midi/amon_midi.h"
 #include "usb/amon_usb.h"
 
 namespace amon {
@@ -44,8 +46,6 @@ constexpr size_t kSupportedRateCount = sizeof(kSupportedRates) / sizeof(kSupport
 constexpr UInt32 kDefaultBufferFrames = 512;
 constexpr UInt32 kMinBufferFrames = 64;
 constexpr UInt32 kMaxBufferFrames = 4096;
-constexpr UInt32 kInputChannels = 2;
-constexpr UInt32 kOutputChannels = 2;
 
 bool isInputScope(AudioObjectPropertyScope scope) {
   return scope == kAudioObjectPropertyScopeInput;
@@ -112,19 +112,21 @@ class Driver {
   std::atomic<ULONG> refCount_{1};
 
   USBDevice usb_;
+  std::unique_ptr<MIDIBridge> midi_;
   std::mutex stateMutex_;
   std::condition_variable controlCV_;
   std::thread controlThread_;
   bool shutdown_ = false;
   bool needStream_ = false;
-  bool reconfigure_ = false;
 
   std::atomic<bool> running_{false};
   AudioObjectID deviceID_ = 0;
   Float64 nominalRate_ = 48000.0;
   UInt32 bufferFrames_ = kDefaultBufferFrames;
 
-  float volume_ = 0.5f;
+  float volumeLeft_ = 1.0f;
+  float volumeRight_ = 1.0f;
+  float inputGain_ = 1.0f;
   bool outputMuted_ = false;
   bool inputMuted_ = false;
   bool monitorEnabled_ = false;
@@ -133,14 +135,16 @@ class Driver {
 
   uint32_t lastSequence_ = 0;
   uint32_t levelSequence_ = 0;
-  float lastVolume_ = -1.0f;
-  bool lastOutputMute_ = false;
-  bool lastInputMute_ = false;
   bool lastMonitor_ = false;
+  bool lastInputMute_ = false;
   UInt32 lastSource_ = 0;
   bool dirty_ = false;
+  bool codecInitialized_ = false;
+  std::chrono::steady_clock::time_point nextCodecRetry_{};
 
-  std::atomic<float> softwareVolume_{0.5f};
+  std::atomic<float> softwareVolumeLeft_{1.0f};
+  std::atomic<float> softwareVolumeRight_{1.0f};
+  std::atomic<float> softwareInputGain_{1.0f};
   std::atomic<bool> softwareOutputMute_{false};
   std::atomic<bool> softwareInputMute_{false};
   std::atomic<float> inputPeakLeft_{0.0f};
@@ -288,6 +292,7 @@ Driver::~Driver() {
   }
   controlCV_.notify_all();
   if (controlThread_.joinable()) controlThread_.join();
+  if (midi_) midi_->stop();
   usb_.close();
 }
 
@@ -345,16 +350,32 @@ bool Driver::ensureUSB() {
 }
 
 bool Driver::ensureStreaming() {
-  if (!ensureUSB()) return false;
+  if (!ensureUSB()) {
+    os_log(gLog, "ensureStreaming: USB open failed");
+    return false;
+  }
   uint32_t rate = (uint32_t)llround(nominalRate_);
   if (usb_.isStreaming() && streamRate_ == rate) return true;
   if (usb_.isStreaming()) {
     usb_.stopStreaming();
     streamRate_ = 0;
   }
-  if (!usb_.setSampleRate(rate)) return false;
-  if (!usb_.startStreaming(rate, 32, 4)) return false;
+  if (!usb_.setSampleRate(rate)) {
+    os_log(gLog, "ensureStreaming: setSampleRate %u failed", rate);
+    return false;
+  }
+  if (!usb_.startStreaming(rate, 32, 4)) {
+    os_log(gLog, "ensureStreaming: startStreaming %u failed", rate);
+    return false;
+  }
+  os_log(gLog, "ensureStreaming: started at %u", rate);
   streamRate_ = rate;
+  if (!midi_) {
+    auto bridge = std::make_unique<MIDIBridge>(usb_);
+    if (bridge->start()) {
+      midi_ = std::move(bridge);
+    }
+  }
   if (running_.load()) usb_.inputRing().clear();
   return true;
 }
@@ -373,22 +394,36 @@ void Driver::pollSharedState() {
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    float volume = std::clamp(state.volume, 0.0f, 1.0f);
-    if (std::fabs(volume - volume_) > 0.001f) {
-      volume_ = volume;
+    float left = std::clamp(state.volumeLeft, 0.0f, 1.0f);
+    float right = std::clamp(state.volumeRight, 0.0f, 1.0f);
+    if (std::fabs(left - volumeLeft_) > 0.001f ||
+        std::fabs(right - volumeRight_) > 0.001f) {
+      volumeLeft_ = left;
+      volumeRight_ = right;
+      softwareVolumeLeft_.store(left);
+      softwareVolumeRight_.store(right);
+      changed = true;
+    }
+    float inputGain = std::clamp(state.inputGain, 0.0f, 1.0f);
+    if (std::fabs(inputGain - inputGain_) > 0.001f) {
+      inputGain_ = inputGain;
+      softwareInputGain_.store(inputGain);
       changed = true;
     }
     bool outputMute = state.outputMute != 0;
     if (outputMute != outputMuted_) {
       outputMuted_ = outputMute;
+      softwareOutputMute_.store(outputMute);
       changed = true;
     }
     bool inputMute = state.inputMute != 0;
     if (inputMute != inputMuted_) {
       inputMuted_ = inputMute;
+      softwareInputMute_.store(inputMute);
       changed = true;
     }
-    UInt32 source = state.inputSource ? 1 : 0;
+    UInt32 source = state.inputSource;
+    if (source > 2) source = 0;
     if (source != inputSource_) {
       inputSource_ = source;
       changed = true;
@@ -428,44 +463,64 @@ void Driver::controlLoop() {
                         [this] { return shutdown_ || needStream_ || dirty_; });
     if (shutdown_) break;
 
-    bool dirty = dirty_;
-    bool volumeChanged = false;
-    bool outputMuteChanged = false;
-    bool inputMuteChanged = false;
-    bool sourceChanged = false;
-    bool monitorChanged = false;
-    float volume = volume_;
-    bool outputMute = outputMuted_;
-    bool inputMute = inputMuted_;
-    softwareVolume_.store(volume);
-    softwareOutputMute_.store(outputMute);
-    softwareInputMute_.store(inputMute);
     bool monitor = monitorEnabled_;
+    bool inputMute = inputMuted_;
     UInt32 source = inputSource_;
     dirty_ = false;
-    if (dirty) {
-      volumeChanged = std::fabs(volume - lastVolume_) > 0.001f;
-      outputMuteChanged = outputMute != lastOutputMute_;
-      inputMuteChanged = inputMute != lastInputMute_;
-      sourceChanged = source != lastSource_;
-      monitorChanged = monitor != lastMonitor_;
-      lastVolume_ = volume;
-      lastOutputMute_ = outputMute;
-      lastInputMute_ = inputMute;
-      lastSource_ = source;
-      lastMonitor_ = monitor;
-    }
+    bool sourceChanged = source != lastSource_;
+    bool monitorChanged = monitor != lastMonitor_;
+    bool inputMuteChanged = inputMute != lastInputMute_;
+    lastSource_ = source;
+    lastMonitor_ = monitor;
+    lastInputMute_ = inputMute;
     lock.unlock();
 
-    if (!usb_.isStreaming()) continue;
-    (void)volumeChanged;
-    (void)outputMuteChanged;
-    (void)inputMuteChanged;
+    if (!usb_.isStreaming()) {
+      codecInitialized_ = false;
+      continue;
+    }
+    if (!codecInitialized_) {
+      auto now = std::chrono::steady_clock::now();
+      if (now < nextCodecRetry_) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        continue;
+      }
+      InputSource input = InputSource::Line;
+      if (source == 1) input = InputSource::Mic;
+      if (source == 2) input = InputSource::Aux;
+      bool initOk = initializeCodec(usb_, 1000);
+      bool dacOk = setOutputVolume(usb_, 0xFF, 0xFF, false, 1000);
+      bool muteOk = setInputMute(usb_, inputMute, 1000);
+      bool muxOk = setInputSource(usb_, input, 1000);
+      bool monitorOk = setMonitor(usb_, monitor, 1000);
+      bool ok = initOk && dacOk && muteOk && muxOk && monitorOk;
+      os_log(gLog, "codec init=%d dac=%d mute=%d mux=%d monitor=%d %{public}s",
+             initOk, dacOk, muteOk, muxOk, monitorOk,
+             ok ? "ok" : usb_.lastError().c_str());
+      lastSource_ = source;
+      lastMonitor_ = monitor;
+      lastInputMute_ = inputMute;
+      codecInitialized_ = ok;
+      if (!ok) nextCodecRetry_ = now + std::chrono::seconds(2);
+      continue;
+    }
     if (sourceChanged) {
-      setInputSource(usb_, source ? InputSource::Mic : InputSource::Line, 1000);
+      InputSource input = InputSource::Line;
+      if (source == 1) input = InputSource::Mic;
+      if (source == 2) input = InputSource::Aux;
+      bool ok = setInputSource(usb_, input, 1000);
+      os_log(gLog, "set input source=%u ok=%d %{public}s", source, ok,
+             ok ? "" : usb_.lastError().c_str());
     }
     if (monitorChanged) {
-      setMonitor(usb_, monitor, 1000);
+      bool ok = setMonitor(usb_, monitor, 1000);
+      os_log(gLog, "set monitor=%d ok=%d %{public}s", monitor, ok,
+             ok ? "" : usb_.lastError().c_str());
+    }
+    if (inputMuteChanged) {
+      bool ok = setInputMute(usb_, inputMute, 1000);
+      os_log(gLog, "set input mute=%d ok=%d %{public}s", inputMute, ok,
+             ok ? "" : usb_.lastError().c_str());
     }
   }
 }
@@ -720,7 +775,7 @@ OSStatus Driver::getPropertyDataSize(AudioObjectID objectID,
         return noErr;
       case kAudioStreamPropertyAvailableVirtualFormats:
       case kAudioStreamPropertyAvailablePhysicalFormats:
-        *size = (UInt32)(kSupportedRateCount * sizeof(AudioStreamBasicDescription));
+        *size = (UInt32)(kSupportedRateCount * sizeof(AudioStreamRangedDescription));
         return noErr;
       default:
         break;
@@ -957,9 +1012,11 @@ OSStatus Driver::getPropertyData(AudioObjectID objectID, const AudioObjectProper
         return noErr;
       case kAudioStreamPropertyAvailableVirtualFormats:
       case kAudioStreamPropertyAvailablePhysicalFormats: {
-        auto* formats = (AudioStreamBasicDescription*)data;
+        auto* descriptions = (AudioStreamRangedDescription*)data;
         for (size_t i = 0; i < kSupportedRateCount; i++) {
-          formats[i] = makeFormat(kSupportedRates[i]);
+          descriptions[i].mFormat = makeFormat(kSupportedRates[i]);
+          descriptions[i].mSampleRateRange.mMinimum = kSupportedRates[i];
+          descriptions[i].mSampleRateRange.mMaximum = kSupportedRates[i];
         }
         return noErr;
       }
@@ -1057,9 +1114,10 @@ OSStatus Driver::doIOOperation(AudioObjectID id, AudioObjectID, UInt32, UInt32 o
     float peakLeft = 0.0f;
     float peakRight = 0.0f;
     bool muted = softwareInputMute_.load();
+    float gain = softwareInputGain_.load();
     for (UInt32 i = 0; i < frames; i++) {
-      float l = muted ? 0.0f : samples[i * 2] / 8388608.0f;
-      float r = muted ? 0.0f : samples[i * 2 + 1] / 8388608.0f;
+      float l = muted ? 0.0f : samples[i * 2] / 8388608.0f * gain;
+      float r = muted ? 0.0f : samples[i * 2 + 1] / 8388608.0f * gain;
       buffer[i * 2] = l;
       buffer[i * 2 + 1] = r;
       peakLeft = std::max(peakLeft, std::fabs(l));
@@ -1074,10 +1132,12 @@ OSStatus Driver::doIOOperation(AudioObjectID id, AudioObjectID, UInt32, UInt32 o
     std::vector<int32_t> samples(frames * 2);
     float peakLeft = 0.0f;
     float peakRight = 0.0f;
-    float gain = softwareOutputMute_.load() ? 0.0f : softwareVolume_.load();
+    bool muted = softwareOutputMute_.load();
+    float gainLeft = muted ? 0.0f : softwareVolumeLeft_.load();
+    float gainRight = muted ? 0.0f : softwareVolumeRight_.load();
     for (UInt32 i = 0; i < frames; i++) {
-      float l = std::clamp(buffer[i * 2] * gain, -1.0f, 1.0f);
-      float r = std::clamp(buffer[i * 2 + 1] * gain, -1.0f, 1.0f);
+      float l = std::clamp(buffer[i * 2] * gainLeft, -1.0f, 1.0f);
+      float r = std::clamp(buffer[i * 2 + 1] * gainRight, -1.0f, 1.0f);
       peakLeft = std::max(peakLeft, std::fabs(l));
       peakRight = std::max(peakRight, std::fabs(r));
       samples[i * 2] = (int32_t)lrintf(l * 8388607.0f);

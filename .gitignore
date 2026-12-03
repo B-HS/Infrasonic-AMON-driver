@@ -21,6 +21,12 @@ tools/outputtest
 tools/controltest_ca
 tools/coreaudiotest
 tools/customprops
+tools/defaultout
+tools/formats
+tools/midilist
+tools/midirecv
+tools/midisend
+tools/ratetest
 tools/usbprobe/usbprobe
 tools/usbprobe/usbiso
 tools/usbprobe/usbstream
