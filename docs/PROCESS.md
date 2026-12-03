@@ -42,6 +42,7 @@ Infrasonic AMON(VID `0x1A4E`, PID `0x7021`)을 최신 macOS(Apple Silicon, macOS
 - [x] MIDI 4바이트 슬롯 + `0xFD` 패딩 수정, 전송 후 제어 레지스터 유지 확인
 - [x] 잘못된 MIDI 슬롯으로 stall된 bulk 파이프 복구 (`ClearPipeStall` + USB 재연결)
 - [x] 최종 48kHz/96kHz 입출력, codec init, MIDI out/in 재검증
+- [x] 패널 기술 정보(hex) 제거 및 README 정리
 - [x] 최종 문서 정리 및 커밋·푸시
 
 ## 구현 상태

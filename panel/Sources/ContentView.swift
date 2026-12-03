@@ -407,9 +407,6 @@ struct ContentView: View {
                     model.toggleInputMute()
                 }
                 Spacer()
-                Text(model.inputGainDB + " dB")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -418,9 +415,9 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .tracking(1)
                     Spacer()
-                    Text("ADC 0x0E/0x0F")
-                        .font(.system(size: 8, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    Text(model.inputGainDB + " dB")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(accent)
                 }
                 Slider(value: Binding(get: { model.inputGain },
                                       set: { model.setInputGain($0) }), in: 0...255)
@@ -429,12 +426,10 @@ struct ContentView: View {
             meterPair(title: "IN", levels: model.inputLevels)
             Spacer(minLength: 0)
             Divider().overlay(Color.white.opacity(0.06))
-            HStack(spacing: 10) {
-                codecChip("MUX", "0x15")
-                codecChip("GAIN", "0x0E/0x0F")
-                codecChip("MUTE", "0x100")
-                Spacer()
-            }
+            Text("ANALOG INPUT PATH")
+                .font(.system(size: 8, weight: .semibold, design: .rounded))
+                .foregroundStyle(.secondary)
+                .tracking(1)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -465,11 +460,11 @@ struct ContentView: View {
                         model.toggleLink()
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("DAC")
+                        Text("MASTER")
                             .font(.system(size: 9, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                             .tracking(1)
-                        Text("0x03 / 0x04")
+                        Text("SOFTWARE GAIN")
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -675,17 +670,6 @@ struct ContentView: View {
             .font(.system(size: 8, weight: .semibold, design: .rounded))
             .foregroundStyle(.secondary)
             .tracking(1)
-    }
-
-    private func codecChip(_ name: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(name)
-                .font(.system(size: 7, weight: .semibold, design: .rounded))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 8, design: .monospaced))
-                .foregroundStyle(.secondary)
-        }
     }
 
     private func rateLabel(_ rate: Double) -> String {
